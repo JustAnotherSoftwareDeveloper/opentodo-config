@@ -1,0 +1,23 @@
+[Unit]
+Description=OpenTodo task server (Docker Compose)
+Requires=docker.service
+PartOf=docker.service
+Wants=network-online.target
+After=docker.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+WorkingDirectory=/opt/opentodo
+ExecStartPre=/usr/bin/docker compose config --quiet
+ExecStart=/usr/bin/docker compose up --pull never --exit-code-from opentodo
+ExecStartPost=/bin/sh -c 'until /usr/bin/docker exec opentodo /opentodo healthcheck >/dev/null 2>&1; do sleep 2; done'
+ExecStop=/usr/bin/docker compose stop --timeout 30
+ExecStopPost=-/usr/bin/docker compose stop --timeout 30
+Restart=always
+RestartSec=10s
+TimeoutStartSec=90s
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=multi-user.target docker.service
