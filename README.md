@@ -5,14 +5,14 @@ Self-host OpenTodo on a Linux machine with Docker Compose, systemd, and native T
 ## Architecture
 
 - OpenTodo uses the upstream `ghcr.io/opentodoapp/opentodo:stable` image.
-- SQLite, attachments, and local backup archives live in the explicitly named `opentodo-data` Docker volume, mounted at `/data`. OpenTodo initializes its own database.
+- SQLite, attachments, and local backup archives live in the explicitly named external `opentodo-data` Docker volume, mounted at `/data`. OpenTodo initializes its own database.
 - Docker publishes only `127.0.0.1:8080`. Tailscale Serve terminates HTTPS and makes the app available inside your tailnet, subject to your access rules. Do not enable Funnel.
 - systemd supervises foreground Compose, waits for application readiness, restarts on process exit, and starts the service at boot. Docker's container restart policy is deliberately disabled.
 - systemd also schedules image updates. Git controls deployment configuration, not application binaries or task data.
 
 ## Prerequisites
 
-A systemd-based Linux host (including Linux Mint), Git, Docker Engine 28+ with the Compose v2 plugin, native Tailscale, Python 3, OpenSSL and curl.
+A systemd-based Linux host (including Linux Mint), Git, Docker Engine 28+ with the Compose v2 plugin, native Tailscale, Python 3, OpenSSL, `flock` (util-linux), and curl for manual health checks.
 
 Install Docker from the official [Docker Engine instructions](https://docs.docker.com/engine/install/ubuntu/) (use Mint's Ubuntu base codename; LMDE uses Debian instructions). Install and authenticate Tailscale using the [Linux installation instructions](https://tailscale.com/kb/1031/install-linux).
 
@@ -34,7 +34,7 @@ cd opentodo-config
 sudo bash setup.sh
 ```
 
-The installer stages files under `/opt/opentodo`, creates a root-only `.env` with a random setup token if no local environment file was supplied, installs the systemd units, pulls the initial image if missing, starts OpenTodo, sets up private Tailscale Serve, and enables the update timer. It refuses to take over an unmanaged installation, existing named volume, or conflicting Serve/Funnel configuration.
+The installer stages files under `/opt/opentodo`, creates a root-only `.env` with a random setup token if no local environment file was supplied, creates the named volume once, installs the systemd units, pulls the initial image if missing, starts OpenTodo, sets up private Tailscale Serve, and enables the update timer. It refuses to take over an unmanaged installation, existing named volume, or conflicting Serve/Funnel configuration. On reinstallation it refuses to recreate a missing data volume, preventing a silent empty database.
 
 Open the HTTPS URL printed by the script and create your owner account. Retrieve the setup token locally:
 
@@ -78,7 +78,7 @@ Use systemctl rather than detached Compose commands to control the normal applic
 
 The timer runs at 04:00 host-local time on the first of each month. If the machine was off, a missed run is caught up on the next boot. The update service pulls the stable image; only after a successful pull does it request a restart of an active OpenTodo service. An intentionally stopped app is not restarted by the updater. There is a brief outage even if the image is unchanged. Normal application restarts do not pull.
 
-The stable tag tracks upstream releases, including major versions, not development builds. Upstream handles migrations on startup; automatic rollback is deliberately not implemented because migrating SQLite databases can make downgrades unsafe. Review [upstream releases](https://github.com/OpenTodoApp/OpenTodo/releases) before important upgrades, and disable the timer if you need a controlled maintenance window.
+The stable tag tracks upstream releases, including major versions, not development builds. Upstream handles migrations on startup and takes a pre-migration backup; automatic rollback is deliberately not implemented because migrating SQLite databases can make downgrades unsafe. Review [upstream releases](https://github.com/OpenTodoApp/OpenTodo/releases) before important upgrades, and disable the timer if you need a controlled maintenance window.
 
 To change deployment configuration itself, not just the image:
 
@@ -97,6 +97,7 @@ For a built-in backup restore, disable the update timer, stop the service, and f
 
 ```bash
 sudo systemctl disable --now opentodo-update.timer
+sudo systemctl stop opentodo-update.service
 sudo systemctl stop opentodo.service
 sudo docker compose -f /opt/opentodo/compose.yaml run --rm --no-deps opentodo restore /data/backups/ARCHIVE.tar.gz
 sudo systemctl start opentodo.service
@@ -104,7 +105,7 @@ sudo systemctl start opentodo.service
 
 The restore replaces live server data; first preserve the current state separately. Check restored data and client synchronization before re-enabling updates. Devices with newer changes may sync those changes back; restoring a backup is not necessarily a complete rollback across clients.
 
-**Never run `docker compose down -v` or delete the `opentodo-data` volume unless you intend to destroy the data.**
+The volume is external, so Compose does not remove it even with `down -v`. **Never explicitly delete `opentodo-data` or prune unused named volumes unless you intend to destroy the data.** Keep independent backups.
 
 ## File layout
 
