@@ -20,3 +20,4 @@ services:
 volumes:
   data:
     name: opentodo-data
+    external: true # Never let Compose delete the task data volume
