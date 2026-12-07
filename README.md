@@ -98,8 +98,7 @@ For a built-in backup restore, disable the update timer, stop the service, and f
 ```bash
 sudo systemctl disable --now opentodo-update.timer
 sudo systemctl stop opentodo.service
-cd /opt/opentodo
-sudo docker compose run --rm --no-deps opentodo restore /data/backups/ARCHIVE.tar.gz
+sudo docker compose -f /opt/opentodo/compose.yaml run --rm --no-deps opentodo restore /data/backups/ARCHIVE.tar.gz
 sudo systemctl start opentodo.service
 ```
 
