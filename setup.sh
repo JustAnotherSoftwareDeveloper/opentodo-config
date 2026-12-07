@@ -12,11 +12,14 @@ dest=/opt/opentodo
 units=/etc/systemd/system
 unit_names=(opentodo.service opentodo-update.service opentodo-update.timer)
 
-for cmd in docker tailscale systemctl python3 openssl curl; do
+for cmd in docker tailscale systemctl timedatectl python3 openssl flock; do
     command -v "$cmd" >/dev/null || die "Missing prerequisite: $cmd (see README)"
 done
 [[ -x /usr/bin/docker ]] || die "Docker must be at /usr/bin/docker"
 docker compose version >/dev/null || die "Docker Compose v2 is required"
+# Prevent overlapping installer runs. The lock is held until this process exits.
+exec 9>/run/lock/opentodo-config.lock
+flock -n 9 || die "Another setup process is running"
 systemctl enable --now docker.service tailscaled.service
 
 version=$(docker version --format '{{.Server.Version}}')
@@ -36,12 +39,13 @@ url="https://$host"
 
 # Refuse to overwrite existing Serve/Funnel configuration, except for the
 # exact private HTTPS proxy this installer manages.
-tailscale serve status --json | python3 -c '
+check_serve() {
+    tailscale serve status --json | python3 -c '
 import json, sys
 raw = sys.stdin.read().strip()
 c = json.loads(raw) if raw else {}
 if not c or not any(c.values()):
-    sys.exit(0)
+    sys.exit(0 if sys.argv[2] == "allow-empty" else "Tailscale Serve is not configured")
 key = sys.argv[1] + ":443"
 tcp = c.get("TCP") or {}
 web = c.get("Web") or {}
@@ -52,7 +56,9 @@ if (set(tcp) == {"443"} and tcp["443"].get("HTTPS") is True
     and not any(funnel.values()) and not c.get("Foreground")):
     sys.exit(0)
 sys.exit("Existing Serve/Funnel configuration differs. Review sudo tailscale serve status before continuing.")
-' "$host"
+' "$host" "$1"
+}
+check_serve allow-empty
 
 # Protect installations not created by this repository.
 if [[ ! -f $dest/.managed-by-opentodo-config ]]; then
@@ -66,9 +72,13 @@ if [[ ! -f $dest/.managed-by-opentodo-config ]]; then
        docker volume inspect opentodo-data >/dev/null 2>&1; then
         die "Existing OpenTodo container or volume; back up and migrate manually"
     fi
+    install -d -m 0750 -o root -g root "$dest"
+    docker volume create opentodo-data >/dev/null
+    touch "$dest/.managed-by-opentodo-config"
+else
+    docker volume inspect opentodo-data >/dev/null 2>&1 ||
+        die "Data volume is missing; recover it from backup before proceeding"
 fi
-install -d -m 0750 -o root -g root "$dest"
-touch "$dest/.managed-by-opentodo-config"
 
 # Never replace an existing deployed .env. A local .env is optional.
 if [[ ! -e $dest/.env ]]; then
@@ -103,8 +113,10 @@ systemctl enable opentodo.service
 systemctl restart opentodo.service
 
 tailscale serve --bg --https=443 http://127.0.0.1:8080
+check_serve require-configured
 systemctl enable --now opentodo-update.timer
 printf '\nOpenTodo: %s/\n' "$url"
 printf 'Initial setup token: sudo grep ^OPENTODO_SETUP_TOKEN= %s/.env\n' "$dest"
 printf 'If token is empty, retrieve the one-time setup code from: sudo journalctl -u opentodo.service\n'
+printf 'Verify backups in Settings before relying on automatic updates.\n'
 printf 'Check the monthly schedule: systemctl list-timers opentodo-update.timer\n'
