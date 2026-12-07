@@ -1,0 +1,22 @@
+name: opentodo
+services:
+  opentodo:
+    image: ghcr.io/opentodoapp/opentodo:stable
+    container_name: opentodo
+    restart: "no" # systemd owns the lifecycle
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - app.env
+    volumes:
+      - data:/data
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:
+    name: opentodo-data
