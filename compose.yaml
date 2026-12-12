@@ -18,7 +18,6 @@ services:
       - "traefik.enable=true"
       - "traefik.http.routers.todo.rule=Host(`${OPENTODO_HOST:?OPENTODO_HOST must be set}`)"
       - "traefik.http.routers.todo.entrypoints=websecure"
-      - "traefik.http.routers.todo.tls=true"
       - "traefik.http.services.todo.loadbalancer.server.port=8080"
     stop_grace_period: 30s
     logging:
