@@ -4,12 +4,22 @@ services:
     image: ghcr.io/opentodoapp/opentodo:stable
     container_name: opentodo
     restart: "no" # systemd owns the lifecycle
+    # Temporary loopback fallback port during reverse proxy migration.
+    # Remove this ports block after verifying the Traefik HTTPS route works.
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${OPENTODO_LOCAL_PORT:-8081}:8080"
     env_file:
       - .env
     volumes:
       - data:/data
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.todo.rule=Host(`${OPENTODO_HOST:?OPENTODO_HOST must be set}`)"
+      - "traefik.http.routers.todo.entrypoints=websecure"
+      - "traefik.http.routers.todo.tls=true"
+      - "traefik.http.services.todo.loadbalancer.server.port=8080"
     stop_grace_period: 30s
     logging:
       driver: json-file
@@ -21,3 +31,8 @@ volumes:
   data:
     name: opentodo-data
     external: true # Never let Compose delete the task data volume
+
+networks:
+  proxy:
+    name: proxy
+    external: true

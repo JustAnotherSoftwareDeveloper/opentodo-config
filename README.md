@@ -1,40 +1,34 @@
 # OpenTodo configuration
 
-Self-host OpenTodo on a Linux machine with Docker Compose, systemd, and native Tailscale. No public port forwarding, static IP, separate database server, or external reverse proxy is required.
+Self-host OpenTodo on a Linux machine with Docker Compose, systemd, and a Traefik reverse proxy over Tailscale. No public port forwarding, static IP, or separate database server is required.
 
 ## Architecture
 
 - OpenTodo uses the upstream `ghcr.io/opentodoapp/opentodo:stable` image.
 - SQLite, attachments, and local backup archives live in the explicitly named external `opentodo-data` Docker volume, mounted at `/data`. OpenTodo initializes its own database.
-- Docker publishes only `127.0.0.1:8080`. Tailscale Serve terminates HTTPS and makes the app available inside your tailnet, subject to your access rules. Do not enable Funnel.
+- OpenTodo attaches to the shared external `proxy` Docker network and exposes itself to Traefik via Docker Compose labels (`traefik.enable=true`, `Host(${OPENTODO_HOST})`, `websecure` entrypoint).
+- During migration from a direct host port / Tailscale Serve, a temporary loopback port (`127.0.0.1:${OPENTODO_LOCAL_PORT:-8081}:8080`) is kept in `compose.yaml`. Remove the `ports:` block after verifying the Traefik HTTPS route works end to end.
 - systemd supervises foreground Compose, waits for application readiness, restarts on process exit, and starts the service at boot. Docker's container restart policy is deliberately disabled.
 - systemd also schedules image updates. Git controls deployment configuration, not application binaries or task data.
 
 ## Prerequisites
 
-A systemd-based Linux host (including Linux Mint), Git, Docker Engine 28+ with the Compose v2 plugin, native Tailscale, Python 3, OpenSSL, `flock` (util-linux), and curl for manual health checks.
-
-Install Docker from the official [Docker Engine instructions](https://docs.docker.com/engine/install/ubuntu/) (use Mint's Ubuntu base codename; LMDE uses Debian instructions). Install and authenticate Tailscale using the [Linux installation instructions](https://tailscale.com/kb/1031/install-linux).
-
-```bash
-sudo tailscale up
-tailscale status
-docker compose version
-```
-
-Enable MagicDNS and HTTPS certificates in the [Tailscale DNS settings](https://login.tailscale.com/admin/dns). The installer expects the machine to be connected and derives the HTTPS hostname automatically. Keep the host powered on, connected, and awake. Install Tailscale on each client device and sign into the same tailnet.
+A systemd-based Linux host (including Linux Mint), Git, Docker Engine 28+ with the Compose v2 plugin, OpenSSL, `flock` (util-linux), `curl` for manual health checks, and a Traefik reverse proxy attached to the shared external `proxy` Docker network (see `traefik-config`).
 
 ## Install
 
-Clone this repository, inspect the files, then run:
+Clone this repository, inspect the files, then configure `.env` and run:
 
 ```bash
 git clone https://github.com/JustAnotherSoftwareDeveloper/opentodo-config.git
 cd opentodo-config
+cp .env.example .env
+chmod 600 .env
+# Edit .env to set OPENTODO_HOST and OPENTODO_BASE_URL (leave OPENTODO_SETUP_TOKEN blank or generate one)
 sudo bash setup.sh
 ```
 
-The installer stages files under `/opt/opentodo`, creates a root-only `.env` with a random setup token if no local environment file was supplied, creates the named volume once, installs the systemd units, pulls the initial image if missing, starts OpenTodo, sets up private Tailscale Serve, and enables the update timer. It refuses to take over an unmanaged installation, existing named volume, or conflicting Serve/Funnel configuration. On reinstallation it refuses to recreate a missing data volume, preventing a silent empty database.
+The installer stages files under `/opt/opentodo`, preserves any existing `/opt/opentodo/.env` and `opentodo-data` volume, ensures the shared `proxy` Docker network exists, installs the systemd units, pulls the initial image if missing, starts OpenTodo, and enables the update timer. It refuses to take over an unmanaged installation or existing unmanaged volume. On reinstallation it refuses to recreate a missing data volume, preventing a silent empty database.
 
 Open the HTTPS URL printed by the script and create your owner account. Retrieve the setup token locally:
 
@@ -44,16 +38,35 @@ sudo grep '^OPENTODO_SETUP_TOKEN=' /opt/opentodo/.env
 
 If you supplied an empty token, OpenTodo uses the generated one-time setup code; find it in `sudo journalctl -u opentodo.service`. Do not share either value.
 
+### Migrating an existing deployment to Traefik
+
+Your existing SQLite database, `opentodo-data` volume, `/opt/opentodo/.env` secrets, and monthly update timer are preserved automatically:
+
+1. Edit `/opt/opentodo/.env` to add `OPENTODO_HOST` and update `OPENTODO_BASE_URL` to your canonical Traefik HTTPS URL:
+   ```bash
+   sudoedit /opt/opentodo/.env
+   # Set:
+   #   OPENTODO_HOST=todo.<subdomain>.duckdns.org
+   #   OPENTODO_BASE_URL=https://todo.<subdomain>.duckdns.org
+   ```
+2. Reapply the deployment:
+   ```bash
+   cd opentodo-config
+   sudo bash setup.sh
+   ```
+3. Verify `https://todo.<subdomain>.duckdns.org/healthz` works through Traefik from a Tailscale device.
+4. Once confirmed, remove the temporary `ports:` block from `compose.yaml` (and `OPENTODO_LOCAL_PORT` from `.env`), commit, and rerun `sudo bash setup.sh`.
+
 ### Local configuration
 
-The tracked `.env.example` contains placeholders and safe defaults. No machine-specific values or credentials belong in Git. The optional checkout `.env` is ignored and copied during initial installation only. Normally let setup generate it automatically. Change the active environment with:
+The tracked `.env.example` contains placeholders and safe defaults. No machine-specific values or credentials belong in Git. The optional checkout `.env` is ignored and copied during initial installation only. Change the active environment with:
 
 ```bash
 sudoedit /opt/opentodo/.env
 sudo systemctl restart opentodo.service
 ```
 
-The base URL must match the Tailscale HTTPS origin, without a trailing slash. Existing deployed environment files and the Docker volume are retained when setup is rerun. The installer replaces managed Compose and unit files from the checkout. Review changes before running it as root.
+`OPENTODO_BASE_URL` must match `https://${OPENTODO_HOST}`, without a trailing slash. Existing deployed environment files and the Docker volume are retained when setup is rerun. The installer replaces managed Compose and unit files from the checkout. Review changes before running it as root.
 
 ## Operations
 
@@ -69,8 +82,7 @@ The base URL must match the Tailscale HTTPS origin, without a trailing slash. Ex
 | Update logs | `sudo journalctl -u opentodo-update.service` |
 | Suspend updates | `sudo systemctl disable --now opentodo-update.timer` |
 | Resume updates | `sudo systemctl enable --now opentodo-update.timer` |
-| Check HTTPS proxy | `sudo tailscale serve status` |
-| Local health/version | `curl -fsS http://127.0.0.1:8080/healthz` |
+| Health check (via Traefik) | `curl -fsS https://todo.<subdomain>.duckdns.org/healthz` |
 
 Use systemctl rather than detached Compose commands to control the normal application service.
 
@@ -110,7 +122,7 @@ The volume is external, so Compose does not remove it even with `down -v`. **Nev
 ## File layout
 
 ```text
-compose.yaml                  # Runtime definition
+compose.yaml                  # Runtime definition (proxy network + Traefik labels)
 .env.example                  # Public configuration template
 .gitignore                    # Excludes instance secrets
 setup.sh                      # Initial installation / config reapplication
@@ -120,4 +132,4 @@ systemd/
   opentodo-update.timer       # Monthly schedule
 ```
 
-References: [OpenTodo Docker documentation](https://open-todo.app/docs/self-hosting/docker/), [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve), [Docker volume backups](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes).
+References: [OpenTodo Docker documentation](https://open-todo.app/docs/self-hosting/docker/), [Traefik Docker Provider](https://doc.traefik.io/traefik/providers/docker/), [Docker volume backups](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes).

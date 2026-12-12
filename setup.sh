@@ -12,7 +12,7 @@ dest=/opt/opentodo
 units=/etc/systemd/system
 unit_names=(opentodo.service opentodo-update.service opentodo-update.timer)
 
-for cmd in docker tailscale systemctl timedatectl python3 openssl flock; do
+for cmd in docker systemctl timedatectl openssl flock; do
     command -v "$cmd" >/dev/null || die "Missing prerequisite: $cmd (see README)"
 done
 [[ -x /usr/bin/docker ]] || die "Docker must be at /usr/bin/docker"
@@ -20,45 +20,11 @@ docker compose version >/dev/null || die "Docker Compose v2 is required"
 # Prevent overlapping installer runs. The lock is held until this process exits.
 exec 9>/run/lock/opentodo-config.lock
 flock -n 9 || die "Another setup process is running"
-systemctl enable --now docker.service tailscaled.service
+systemctl enable --now docker.service
 
 version=$(docker version --format '{{.Server.Version}}')
 [[ $version =~ ^([0-9]+)\. ]] && (( BASH_REMATCH[1] >= 28 )) ||
     die "Docker Engine 28+ is required for safe loopback port publishing"
-
-# Derive the instance URL without embedding a private hostname in Git.
-host=$(tailscale status --json | python3 -c '
-import json, sys
-s = json.load(sys.stdin)
-if s.get("BackendState") != "Running":
-    sys.exit("Tailscale is not connected; run sudo tailscale up first")
-print(s["Self"]["DNSName"].rstrip("."))
-')
-[[ $host =~ ^[a-zA-Z0-9.-]+\.ts\.net$ ]] || die "No valid Tailscale DNS name"
-url="https://$host"
-
-# Refuse to overwrite existing Serve/Funnel configuration, except for the
-# exact private HTTPS proxy this installer manages.
-check_serve() {
-    tailscale serve status --json | python3 -c '
-import json, sys
-raw = sys.stdin.read().strip()
-c = json.loads(raw) if raw else {}
-if not c or not any(c.values()):
-    sys.exit(0 if sys.argv[2] == "allow-empty" else "Tailscale Serve is not configured")
-key = sys.argv[1] + ":443"
-tcp = c.get("TCP") or {}
-web = c.get("Web") or {}
-funnel = c.get("AllowFunnel") or {}
-if (set(tcp) == {"443"} and tcp["443"].get("HTTPS") is True
-    and set(web) == {key}
-    and web[key].get("Handlers") == {"/": {"Proxy": "http://127.0.0.1:8080"}}
-    and not any(funnel.values()) and not c.get("Foreground")):
-    sys.exit(0)
-sys.exit("Existing Serve/Funnel configuration differs. Review sudo tailscale serve status before continuing.")
-' "$host" "$1"
-}
-check_serve allow-empty
 
 # Protect installations not created by this repository.
 if [[ ! -f $dest/.managed-by-opentodo-config ]]; then
@@ -87,15 +53,29 @@ if [[ ! -e $dest/.env ]]; then
     else
         token=$(openssl rand -hex 32)
         timezone=$(timedatectl show -p Timezone --value)
-        sed -e "s|^OPENTODO_BASE_URL=.*|OPENTODO_BASE_URL=$url|" \
-            -e "s|^OPENTODO_SETUP_TOKEN=.*|OPENTODO_SETUP_TOKEN=$token|" \
+        sed -e "s|^OPENTODO_SETUP_TOKEN=.*|OPENTODO_SETUP_TOKEN=$token|" \
             -e "s|^TZ=.*|TZ=$timezone|" "$src/.env.example" > "$dest/.env"
+        chmod 0600 "$dest/.env"
+        die "Created $dest/.env — set OPENTODO_HOST and OPENTODO_BASE_URL, then rerun: sudo bash setup.sh"
     fi
 fi
 chmod 0600 "$dest/.env"
-# Require the deployed base URL to match the actual private HTTPS endpoint.
+
+# Validate Traefik hostname and canonical base URL without embedding private domains in Git.
+host=$(awk -F= '/^OPENTODO_HOST=/{sub(/^[^=]*=/,""); print; exit}' "$dest/.env")
+[[ $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] ||
+    die "Set OPENTODO_HOST (e.g. todo.<subdomain>.duckdns.org) in $dest/.env and rerun"
+[[ "$host" != "todo.your-subdomain.duckdns.org" ]] ||
+    die "Replace placeholder OPENTODO_HOST in $dest/.env and rerun"
+
+url="https://$host"
 grep -Fxq "OPENTODO_BASE_URL=$url" "$dest/.env" ||
     die "Set OPENTODO_BASE_URL=$url in $dest/.env and rerun"
+
+# Ensure the shared external Traefik proxy network exists.
+if ! docker network inspect proxy >/dev/null 2>&1; then
+    docker network create proxy >/dev/null
+fi
 
 install -m 0644 -o root -g root "$src/compose.yaml" "$dest/compose.yaml"
 for unit in "${unit_names[@]}"; do
@@ -111,10 +91,8 @@ fi
 systemctl daemon-reload
 systemctl enable opentodo.service
 systemctl restart opentodo.service
-
-tailscale serve --bg --https=443 http://127.0.0.1:8080
-check_serve require-configured
 systemctl enable --now opentodo-update.timer
+
 printf '\nOpenTodo: %s/\n' "$url"
 printf 'Initial setup token: sudo grep ^OPENTODO_SETUP_TOKEN= %s/.env\n' "$dest"
 printf 'If token is empty, retrieve the one-time setup code from: sudo journalctl -u opentodo.service\n'
