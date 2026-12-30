@@ -4,10 +4,6 @@ services:
     image: ghcr.io/opentodoapp/opentodo:stable
     container_name: opentodo
     restart: "no" # systemd owns the lifecycle
-    # Temporary loopback fallback port during reverse proxy migration.
-    # Remove this ports block after verifying the Traefik HTTPS route works.
-    ports:
-      - "127.0.0.1:${OPENTODO_LOCAL_PORT:-8081}:8080"
     env_file:
       - .env
     volumes:
@@ -16,8 +12,10 @@ services:
       - proxy
     labels:
       - "traefik.enable=true"
+      - "homelab.ingress=${OPENTODO_INGRESS_MODE:-private}"
+      - "traefik.docker.network=${OPENTODO_PROXY_NETWORK:-proxy}"
       - "traefik.http.routers.todo.rule=Host(`${OPENTODO_HOST:?OPENTODO_HOST must be set}`)"
-      - "traefik.http.routers.todo.entrypoints=websecure"
+      - "traefik.http.routers.todo.entrypoints=${OPENTODO_TRAEFIK_ENTRYPOINT:-websecure}"
       - "traefik.http.services.todo.loadbalancer.server.port=8080"
     stop_grace_period: 30s
     logging:
@@ -33,5 +31,5 @@ volumes:
 
 networks:
   proxy:
-    name: proxy
+    name: ${OPENTODO_PROXY_NETWORK:-proxy}
     external: true

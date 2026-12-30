@@ -12,7 +12,7 @@ dest=/opt/opentodo
 units=/etc/systemd/system
 unit_names=(opentodo.service opentodo-update.service opentodo-update.timer)
 
-for cmd in docker systemctl timedatectl openssl flock; do
+for cmd in docker systemctl timedatectl openssl flock python3; do
     command -v "$cmd" >/dev/null || die "Missing prerequisite: $cmd (see README)"
 done
 [[ -x /usr/bin/docker ]] || die "Docker must be at /usr/bin/docker"
@@ -24,7 +24,7 @@ systemctl enable --now docker.service
 
 version=$(docker version --format '{{.Server.Version}}')
 [[ $version =~ ^([0-9]+)\. ]] && (( BASH_REMATCH[1] >= 28 )) ||
-    die "Docker Engine 28+ is required for safe loopback port publishing"
+    die "Docker Engine 28+ is required (found $version)"
 
 # Protect installations not created by this repository.
 if [[ ! -f $dest/.managed-by-opentodo-config ]]; then
@@ -61,20 +61,123 @@ if [[ ! -e $dest/.env ]]; then
 fi
 chmod 0600 "$dest/.env"
 
-# Validate Traefik hostname and canonical base URL without embedding private domains in Git.
-host=$(awk -F= '/^OPENTODO_HOST=/{sub(/^[^=]*=/,""); print; exit}' "$dest/.env")
-[[ $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]] ||
-    die "Set OPENTODO_HOST (e.g. todo.<subdomain>.duckdns.org) in $dest/.env and rerun"
-[[ "$host" != "todo.your-subdomain.duckdns.org" ]] ||
-    die "Replace placeholder OPENTODO_HOST in $dest/.env and rerun"
+# Validate hostname, canonical URL, ingress mode, proxy trust, and signup safeguards.
+eval "$(python3 - "$dest/.env" <<'PY'
+import ipaddress, pathlib, re, shlex, sys
 
-url="https://$host"
-grep -Fxq "OPENTODO_BASE_URL=$url" "$dest/.env" ||
-    die "Set OPENTODO_BASE_URL=$url in $dest/.env and rerun"
+env = {}
+for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    env[k.strip()] = v.strip()
 
-# Ensure the shared external Traefik proxy network exists.
-if ! docker network inspect proxy >/dev/null 2>&1; then
-    docker network create proxy >/dev/null
+host = env.get("OPENTODO_HOST", "")
+if not re.fullmatch(r"[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?", host):
+    sys.exit("Set OPENTODO_HOST (e.g. todo.<subdomain>.duckdns.org) in /opt/opentodo/.env and rerun")
+if host in {
+    "todo.your-subdomain.duckdns.org",
+    "todo.your-private-subdomain.duckdns.org",
+    "todo.your-public-subdomain.duckdns.org",
+}:
+    sys.exit("Replace placeholder OPENTODO_HOST in /opt/opentodo/.env and rerun")
+
+expected_url = f"https://{host}"
+if env.get("OPENTODO_BASE_URL", "") != expected_url:
+    sys.exit(f"Set OPENTODO_BASE_URL={expected_url} in /opt/opentodo/.env and rerun")
+
+mode = env.get("OPENTODO_INGRESS_MODE", "").lower() or "private"
+if mode not in ("private", "public"):
+    sys.exit(f"OPENTODO_INGRESS_MODE must be 'private' or 'public' (got '{mode}')")
+
+expected_ep = "publicsecure" if mode == "public" else "websecure"
+expected_net = "proxy-public" if mode == "public" else "proxy"
+
+ep = env.get("OPENTODO_TRAEFIK_ENTRYPOINT", "")
+if ep and ep != expected_ep:
+    sys.exit(
+        f"OPENTODO_TRAEFIK_ENTRYPOINT='{ep}' conflicts with OPENTODO_INGRESS_MODE='{mode}' "
+        f"(expected '{expected_ep}')"
+    )
+
+net = env.get("OPENTODO_PROXY_NETWORK", "")
+if net and net != expected_net:
+    sys.exit(
+        f"OPENTODO_PROXY_NETWORK='{net}' conflicts with OPENTODO_INGRESS_MODE='{mode}' "
+        f"(expected '{expected_net}')"
+    )
+
+if mode == "public":
+    signup = env.get("OPENTODO_ALLOW_SIGNUP", "false").lower()
+    if signup == "true":
+        sys.exit("Refusing public exposure with OPENTODO_ALLOW_SIGNUP=true; set OPENTODO_ALLOW_SIGNUP=false")
+
+    trusted = env.get("OPENTODO_TRUSTED_PROXIES", "")
+    if not trusted:
+        sys.exit(
+            "Set OPENTODO_TRUSTED_PROXIES (e.g. 172.30.0.2 matching traefik-public's pinned IP) "
+            "in /opt/opentodo/.env when OPENTODO_INGRESS_MODE=public"
+        )
+    entries = [e.strip() for e in trusted.split(",") if e.strip()]
+    if not entries:
+        sys.exit("OPENTODO_TRUSTED_PROXIES cannot be empty in public mode")
+    for entry in entries:
+        if entry == "*":
+            sys.exit("Wildcard OPENTODO_TRUSTED_PROXIES='*' is disallowed in public mode")
+        try:
+            net_obj = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            sys.exit(f"Invalid IP/CIDR in OPENTODO_TRUSTED_PROXIES: '{entry}'")
+        if net_obj.prefixlen == 0:
+            sys.exit(f"Overly broad OPENTODO_TRUSTED_PROXIES entry disallowed in public mode: '{entry}'")
+
+print(f"host={shlex.quote(host)}")
+print(f"url={shlex.quote(expected_url)}")
+print(f"ingress_mode={shlex.quote(mode)}")
+print(f"expected_ep={shlex.quote(expected_ep)}")
+print(f"expected_net={shlex.quote(expected_net)}")
+PY
+)"
+
+# Synchronize derived Traefik entrypoint and proxy network keys in /opt/opentodo/.env
+# so Compose labels and network attachment always match OPENTODO_INGRESS_MODE.
+python3 - "$dest/.env" "$ingress_mode" "$expected_ep" "$expected_net" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+updates = {
+    "OPENTODO_INGRESS_MODE": sys.argv[2],
+    "OPENTODO_TRAEFIK_ENTRYPOINT": sys.argv[3],
+    "OPENTODO_PROXY_NETWORK": sys.argv[4],
+}
+seen = set()
+out = []
+for line in p.read_text(encoding="utf-8").splitlines():
+    matched = False
+    for k, v in updates.items():
+        if line.startswith(f"{k}="):
+            out.append(f"{k}={v}")
+            seen.add(k)
+            matched = True
+            break
+    if not matched:
+        out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+chmod 0600 "$dest/.env"
+
+# Ensure the target external Traefik proxy network exists.
+if [[ "$ingress_mode" == "public" ]]; then
+    if ! docker network inspect "$expected_net" >/dev/null 2>&1; then
+        die "Docker network '${expected_net}' does not exist. Enable PUBLIC_INGRESS_ENABLED=true in /opt/traefik/.env and run traefik-config/install.sh first so '${expected_net}' is created with deterministic subnet IPAM."
+    fi
+else
+    if ! docker network inspect "$expected_net" >/dev/null 2>&1; then
+        docker network create "$expected_net" >/dev/null
+    fi
 fi
 
 install -m 0644 -o root -g root "$src/compose.yaml" "$dest/compose.yaml"
@@ -93,7 +196,7 @@ systemctl enable opentodo.service
 systemctl restart opentodo.service
 systemctl enable --now opentodo-update.timer
 
-printf '\nOpenTodo: %s/\n' "$url"
+printf '\nOpenTodo (%s ingress via %s / %s): %s/\n' "$ingress_mode" "$expected_ep" "$expected_net" "$url"
 printf 'Initial setup token: sudo grep ^OPENTODO_SETUP_TOKEN= %s/.env\n' "$dest"
 printf 'If token is empty, retrieve the one-time setup code from: sudo journalctl -u opentodo.service\n'
 printf 'Verify backups in Settings before relying on automatic updates.\n'
