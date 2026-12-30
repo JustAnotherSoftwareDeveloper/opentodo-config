@@ -114,7 +114,7 @@ The `opentodo-data` volume is `external: true`. **Never delete `opentodo-data` o
 compose.yaml                  # Runtime definition (zero host ports, private/public Traefik labels)
 .env.example                  # Public configuration template (placeholders only)
 .gitignore                    # Excludes instance secrets
-LICENSE                       # MIT
+LICENSE                       # Personal Use Only License
 setup.sh                      # Idempotent installer & ingress validator
 systemd/
   opentodo.service            # Application lifecycle
